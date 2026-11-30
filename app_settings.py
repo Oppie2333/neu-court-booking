@@ -7,7 +7,7 @@ from pathlib import Path
 
 from booking_rules import BOOKING_URL, CHINA, now, minutes, court_numbers, query_interval, validate_config
 
-VERSION = '1.2.0-preview.3'
+VERSION = '1.2.0-preview.7'
 PREFERENCE_KEYS = ('scan_start', 'scan_end', 'play_start', 'play_end', 'court_numbers', 'poll_seconds', 'companions')
 
 
@@ -40,7 +40,7 @@ def default_config():
         'scan_start': release.strftime('%H:%M'), 'scan_end': stop.strftime('%H:%M'),
         'play_start': '14:00', 'play_end': '21:00', 'court_numbers': [], 'poll_seconds': 0.5,
         'max_price_yuan': 30, 'student_hourly_rate_yuan': 15,
-        'payment_mode': 'manual', 'max_successful_bookings': 1, 'max_backoff_seconds': 8,
+        'payment_mode': 'manual', 'max_successful_bookings': 1,
         'confirmation_retry_seconds': 0.5, 'confirmation_max_backoff_seconds': 2,
         'confirmation_max_attempts': None, 'payment_max_attempts': None,
         'companions': [], 'auto_accept_terms': False, 'approved_terms_sha256': '',
@@ -69,7 +69,7 @@ def load_preferences(directory):
     if minutes(config['play_start']) >= minutes(config['play_end']):
         raise ValueError('保存的打球结束时间应晚于开始时间。')
     config['court_numbers'] = court_numbers(config['court_numbers'])
-    config['poll_seconds'] = query_interval(config['poll_seconds'])
+    config['poll_seconds'] = query_interval(config['poll_seconds'], migrate=True)
     day = date.fromisoformat(config['target_date'])
     config['release_at'] = _dated(day, config['scan_start']).isoformat()
     config['stop_at'] = _dated(day, config['scan_end']).isoformat()
@@ -128,6 +128,6 @@ def task_summary(config):
         f'扫描时间：{release:%H:%M}–{stop:%H:%M}',
         f"打球时间范围：{config['play_start']}–{config['play_end']}，完整场次须位于范围内",
         f'场地优先顺序：{courts}', '按场地顺序，再按较早的场次开始时间选择',
-        f"查询间隔：{config['poll_seconds']:g}秒；依次查询，网站繁忙时自动放慢",
+        f"页面检查间隔：{config['poll_seconds']:g}秒，只检查当前页面，不反复请求学校",
         f"同行人：{len(config['companions'])}位", '最多一场；每场最多30元；需要付款时由本人手动完成',
     ])

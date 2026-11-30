@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 
 CHINA = timezone(timedelta(hours=8))
 BOOKING_URL = 'https://book.neu.edu.cn/booking/page/rule/stadium/ypg_ymb'
+MIN_QUERY_INTERVAL = 0.5
 TIME_RE = re.compile(r'(?<!\d)(\d{1,2}):(\d{2})\s*[-—–~～至]\s*(\d{1,2}):(\d{2})(?!\d)')
 
 
@@ -12,16 +13,19 @@ def now():
     return datetime.now(CHINA)
 
 
-def query_interval(value):
+def query_interval(value, *, migrate=False):
     """Normalize the editable fixed interval, including values loaded from JSON."""
     try:
         if isinstance(value, bool):
             raise ValueError
         seconds = float(value)
     except (TypeError, ValueError, OverflowError) as error:
-        raise ValueError('查询间隔请填0.5–60之间的秒数，例如0.5或1。') from error
-    if not math.isfinite(seconds) or not 0.5 <= seconds <= 60:
-        raise ValueError('查询间隔请填0.5–60之间的秒数，例如0.5或1。')
+        raise ValueError('页面检查间隔请填0.5–60秒，例如0.5或1。') from error
+    # Older versions saved query intervals as low as 0.1 seconds.
+    if migrate and 0.1 <= seconds < MIN_QUERY_INTERVAL:
+        return MIN_QUERY_INTERVAL
+    if not math.isfinite(seconds) or not MIN_QUERY_INTERVAL <= seconds <= 60:
+        raise ValueError('页面检查间隔请填0.5–60秒，例如0.5或1。')
     return seconds
 
 
@@ -156,7 +160,7 @@ def validate_config(config):
         raise ValueError('收费核验仅限学生价15元/小时、每场最多30元，并由本人手动付款。')
     interval = config.get('poll_seconds')
     if not isinstance(interval, (int, float)):
-        raise ValueError('查询间隔应为0.5–60之间的数值。')
+        raise ValueError('页面检查间隔应为0.5–60秒。')
     query_interval(interval)
     try:
         retry = config.get('confirmation_retry_seconds', 0.5)
@@ -179,11 +183,3 @@ def validate_config(config):
            or not isinstance(c.get('id'), str) or not c['id'].strip() for c in companions):
         raise ValueError('同行人姓名和账号不能为空。')
     return release, stop
-
-
-def poll_interval(seconds_since_release, failures, config):
-    """A single configured interval; busy responses only slow it down."""
-    interval = query_interval(config.get('poll_seconds', 0.5))
-    if failures:
-        return max(interval, min(config.get('max_backoff_seconds', 8), 2 ** min(failures, 4)))
-    return interval

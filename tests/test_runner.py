@@ -30,6 +30,7 @@ class RunnerTests(unittest.TestCase):
         }, current=self.current)
         self.messages = []
         self.runner = Runner(self.config, self.directory / 'runtime', self.messages.append)
+        self.runner.driver = Mock(current_url=self.config['booking_url'])
 
     def test_scan_uses_user_courts_without_fee_priority_and_submits_only_one(self):
         panels = [
@@ -40,7 +41,8 @@ class RunnerTests(unittest.TestCase):
             {'name': '12号羽毛球场', 'date': '2026-10-24', 'index': '11',
              'slots': ['14:00-15:00 可用']},
         ]
-        self.runner.load_page = Mock(return_value=panels)
+        self.runner.read_availability = Mock(return_value=('ready', panels))
+        self.runner.start_page_request = Mock()
         self.runner.submit = Mock(return_value=True)
         with patch('booking_runner.now', return_value=self.current):
             self.runner.scan()
@@ -49,9 +51,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(selected['name'], '10号羽毛球场')
         self.assertFalse(selected['is_free'])
         snapshot = json.loads((self.runner.runtime / 'status.json').read_text(encoding='utf-8'))
-        self.assertEqual(snapshot['scan_round'], 1)
-        self.assertEqual(snapshot['candidate_count'], 2)
         self.assertEqual(snapshot['stop_at'], self.config['stop_at'])
+        self.runner.start_page_request.assert_called_once()
 
     def test_submission_outside_scan_window_never_touches_browser(self):
         self.runner.check_target_page = Mock()
@@ -60,6 +61,25 @@ class RunnerTests(unittest.TestCase):
                 with self.assertRaises(Halt):
                     self.runner.submit({})
         self.runner.check_target_page.assert_not_called()
+
+    def test_submission_waits_for_existing_page_request_before_validation_click(self):
+        panels = [{'name': '10号羽毛球场', 'date': '2026-10-24', 'index': '9',
+                   'slots': ['14:00-15:00 可用']}]
+        candidate = self.runner.current_candidates(panels)[0]
+        self.runner.check_target_page = Mock(return_value=panels)
+        expand, button = Mock(text='已展开'), Mock()
+        self.runner.driver.find_element.side_effect = [expand, button]
+        self.runner.driver.execute_script.return_value = True
+        watch = Mock()
+        watch.install.return_value = True
+        watch.snapshot.side_effect = [{'sequence': 0, 'active': 1}] * 3 + [{'sequence': 0, 'active': 0}]
+        self.runner.stop.wait = Mock(return_value=False)
+        self.runner.observe_submission = Mock(return_value=True)
+        with patch('booking_runner.now', return_value=self.current), \
+                patch('creation_watch.ValidationWatch', return_value=watch):
+            self.assertTrue(self.runner.submit(candidate))
+        self.assertEqual(self.runner.stop.wait.call_count, 3)
+        button.click.assert_called_once()
 
     def test_repeated_lost_slots_continue_scanning_same_browser_with_stale_inventory(self):
         panels = [
@@ -70,9 +90,11 @@ class RunnerTests(unittest.TestCase):
             {'name': '12号羽毛球场', 'date': '2026-10-24', 'index': '11',
              'slots': ['14:00-15:00 可用']},
         ]
-        browser = self.runner.driver = Mock()
+        browser = self.runner.driver = Mock(current_url=self.config['booking_url'])
+        browser.find_elements.return_value = []
         self.runner.prepare = Mock()
-        self.runner.load_page = Mock(return_value=panels)
+        self.runner.read_availability = Mock(return_value=('ready', panels))
+        self.runner.start_page_request = Mock()
         self.runner.stop.wait = Mock(return_value=False)
         attempts = []
 
@@ -85,37 +107,35 @@ class RunnerTests(unittest.TestCase):
             return True
 
         self.runner.submit = Mock(side_effect=submit)
-        with patch('booking_runner.now', return_value=self.current), patch('booking_runner.time.monotonic', return_value=100):
+        with patch('booking_runner.now', return_value=self.current):
             self.runner.scan()
         self.assertEqual(attempts, [('10号羽毛球场', '14:00-15:00'),
                                     ('10号羽毛球场', '15:00-16:00'), ('8号羽毛球场', '14:00-15:00')])
         self.assertIs(self.runner.driver, browser)
         self.runner.prepare.assert_not_called()
         browser.quit.assert_not_called()
-        self.assertEqual(self.runner.load_page.call_count, 3)
+        self.runner.start_page_request.assert_called_once()
         self.assertFalse(self.runner.stop.is_set())
         self.assertEqual(self.runner.state, 'ORDER_CREATED')
 
-    def test_lost_slot_is_skipped_temporarily_without_blocking_other_slots(self):
+    def test_lost_slot_is_skipped_until_a_new_page_without_blocking_other_slots(self):
         panels = [{'name': '10号羽毛球场', 'date': '2026-10-24', 'index': '9',
                    'slots': ['14:00-15:00 可用', '15:00-16:00 可用']}]
         self.runner.submission = {'date': '2026-10-24', 'name': '10号羽毛球场', 'slot': '14:00-15:00'}
-        self.runner.consecutive_failures = 3
-        with patch('booking_runner.time.monotonic', return_value=100):
-            self.assertFalse(self.runner.resume_after_occupied('该时段已经约满'))
+        self.runner.driver = Mock(current_url=self.config['booking_url'])
+        self.runner.driver.find_elements.return_value = []
+        self.assertFalse(self.runner.resume_after_occupied('该时段已经约满'))
         self.assertIsNone(self.runner.submission)
-        self.assertEqual(self.runner.consecutive_failures, 0)
-        with patch('booking_runner.time.monotonic', return_value=129):
-            self.assertEqual([c['slot'] for c in self.runner.current_candidates(panels)], ['15:00-16:00'])
-        with patch('booking_runner.time.monotonic', return_value=130):
-            self.assertEqual([c['slot'] for c in self.runner.current_candidates(panels)],
-                             ['14:00-15:00', '15:00-16:00'])
-        self.assertEqual(self.runner.occupied_slots, {})
+        self.assertEqual([c['slot'] for c in self.runner.current_candidates(panels)], ['15:00-16:00'])
+        self.assertEqual(len(self.runner.occupied_slots), 1)
 
     def test_only_occupied_candidates_expire_normally_without_relogin(self):
         panels = [{'name': '10号羽毛球场', 'date': '2026-10-24', 'index': '9',
                    'slots': ['14:00-15:00 可用']}]
-        self.runner.load_page = Mock(return_value=panels)
+        self.runner.read_availability = Mock(return_value=('ready', panels))
+        self.runner.start_page_request = Mock()
+        self.runner.driver = Mock(current_url=self.config['booking_url'])
+        self.runner.driver.find_elements.return_value = []
         self.runner.alert = Mock()
         self.runner.submission = {'date': '2026-10-24', 'name': '10号羽毛球场', 'slot': '14:00-15:00'}
         current = [self.current]
@@ -123,12 +143,10 @@ class RunnerTests(unittest.TestCase):
             current[0] = self.runner.deadline
             return False
         self.runner.stop.wait = Mock(side_effect=reach_deadline)
-        with patch('booking_runner.time.monotonic', return_value=100):
-            self.runner.resume_after_occupied('该时段已经约满')
-            self.runner.submit = Mock()
-            # First iteration scans, then the configured deadline stops the task.
-            with patch('booking_runner.now', side_effect=lambda: current[0]):
-                self.runner.scan()
+        self.runner.resume_after_occupied('该时段已经约满')
+        self.runner.submit = Mock()
+        with patch('booking_runner.now', side_effect=lambda: current[0]):
+            self.runner.scan()
         self.runner.submit.assert_not_called()
         self.assertEqual(self.runner.state, 'EXPIRED')
 

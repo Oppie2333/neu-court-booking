@@ -61,7 +61,10 @@ class Driver:
             self.pending_alert = None if self.suppress_alert else self.last.get('message')
         else:
             self.current_url = 'https://book.neu.edu.cn/booking/page/order/test-receipt'
-    def find_elements(self, by, name): return [self.box] if name == 'read_already' else [self.button]
+    def find_elements(self, by, name):
+        if name == 'read_already': return [self.box]
+        if name == 'goPay': return [self.button]
+        return []
     def find_element(self, by, name):
         if name == 'pay_button': return Element(text='已核对的学校收费说明')
         return Element(text='2026-10-19 6号羽毛球场 15:30-17:00 待使用' if name == 'body' else SELECTION['form_slot'])
@@ -120,6 +123,7 @@ class FakeWatch:
     def __init__(self, driver): self.driver = driver
     def install(self): return True
     def arm(self): return True
+    def reset_after_rejection(self): return True
     def snapshot(self):
         return {'sequence': self.driver.sequence, 'pending': 0, 'last': self.driver.last, 'same_context': True}
     def reconcile(self, selection): return None
@@ -148,7 +152,7 @@ class ConfirmationTests(unittest.TestCase):
     def runner(self, agreed):
         reports = []
         runner = SimpleNamespace(driver=Driver(agreed), stop=Stop(not agreed), deadline=now()+timedelta(minutes=1),
-            submission=dict(SELECTION), consecutive_failures=0, occupied_slots={}, report=lambda *args, **kw: reports.append(args),
+            submission=dict(SELECTION), occupied_slots=set(), report=lambda *args, **kw: reports.append(args),
             publish=lambda *args: None, capture=lambda *args: None, alert=lambda: None)
         runner.resume_after_occupied = lambda message: Runner.resume_after_occupied(runner, message)
         return runner, reports
@@ -164,6 +168,68 @@ class ConfirmationTests(unittest.TestCase):
         self.assertEqual(runner.driver.box.clicks, 0)
         self.assertEqual(runner.driver.button.clicks, 1)
         self.assertEqual(reports[-1][0], 'CONFIRMED')
+
+    def test_validation_waits_over_25_seconds_before_creating_order(self):
+        runner, reports = self.runner(True)
+        clock = [now()]
+        start = clock[0]
+        runner.deadline = start + timedelta(seconds=60)
+        class SlowStop(Stop):
+            def wait(self, delay):
+                clock[0] += timedelta(seconds=delay)
+                return False
+        class SlowValidation:
+            def snapshot(self):
+                pending = clock[0] < start + timedelta(seconds=35)
+                if pending:
+                    assert runner.driver.button.clicks == 0
+                return {'sequence': 1, 'pending': int(pending), 'active': int(pending),
+                        'last': None if pending else {'sequence': 1, 'status': 200, 'code': 0}}
+        runner.stop = SlowStop()
+        runner.validation_watch, runner.validation_sequence = SlowValidation(), 1
+        with patch('school_confirmation.now', side_effect=lambda: clock[0]):
+            self.assertTrue(finish_if_verified(runner))
+        self.assertGreaterEqual((clock[0] - start).total_seconds(), 35)
+        self.assertEqual(runner.driver.button.clicks, 1)
+        self.assertEqual(reports[-1][0], 'CONFIRMED')
+
+    def test_creation_waits_over_25_seconds_without_second_click_or_order_query(self):
+        runner, reports = self.runner(True)
+        clock = [now()]
+        start = clock[0]
+        runner.deadline = start + timedelta(seconds=60)
+        class SlowStop(Stop):
+            def wait(self, delay):
+                clock[0] += timedelta(seconds=delay)
+                if clock[0] >= start + timedelta(seconds=35):
+                    runner.driver.current_url = 'https://book.neu.edu.cn/booking/page/order/test-receipt'
+                return False
+        class SlowCreation(FakeWatch):
+            def snapshot(self):
+                return {'sequence': self.driver.sequence, 'pending': int(self.driver.sequence > 0),
+                        'active': int(self.driver.sequence > 0), 'last': None, 'same_context': True}
+            def reconcile(self, selection):
+                raise AssertionError('A pending order must not be queried or retried')
+        runner.driver.button.callback = lambda: setattr(runner.driver, 'sequence', 1)
+        runner.stop = SlowStop()
+        with patch('school_confirmation.now', side_effect=lambda: clock[0]), \
+                patch('school_confirmation.CreationWatch', SlowCreation):
+            self.assertTrue(finish_if_verified(runner))
+        self.assertGreaterEqual((clock[0] - start).total_seconds(), 35)
+        self.assertEqual(runner.driver.button.clicks, 1)
+        self.assertEqual(reports[-1][0], 'CONFIRMED')
+
+    def test_completed_busy_validation_can_retry_without_creating_order(self):
+        runner, reports = self.runner(True)
+        runner.driver.find_elements = lambda *_: []
+        runner.validation_sequence = 1
+        runner.validation_watch = SimpleNamespace(snapshot=lambda: {
+            'sequence': 1, 'pending': 0, 'active': 0,
+            'last': {'sequence': 1, 'status': 200, 'code': 1, 'message': '系统繁忙'}})
+        self.assertFalse(finish_if_verified(runner))
+        self.assertTrue(runner.validation_retry)
+        self.assertIsNone(runner.submission)
+        self.assertEqual(runner.driver.button.clicks, 0)
 
     def test_auto_accept_only_when_authorized_and_unchanged(self):
         runner, reports = self.runner(False)
@@ -383,10 +449,21 @@ class ConfirmationTests(unittest.TestCase):
         self.assertFalse(finish_if_verified(runner))
         self.assertIsNone(runner.submission)
 
+    def test_occupied_result_does_not_switch_forms_if_old_request_is_still_active(self):
+        class CannotReset(FakeWatch):
+            def reset_after_rejection(self): return False
+        runner, reports = self.runner(True)
+        runner.driver.responses = [{'status': 200, 'code': 1, 'message': '场地已满'}]
+        with patch('school_confirmation.CreationWatch', CannotReset):
+            self.assertTrue(finish_if_verified(runner))
+        self.assertIsNotNone(runner.submission)
+        self.assertEqual(runner.occupied_slots, set())
+        self.assertEqual(runner.driver.button.clicks, 1)
+        self.assertEqual(reports[-1][0], 'NEEDS_REVIEW')
+
     def test_busy_confirmations_then_already_full_resume_scanning(self):
         for code in (1, None):
             runner, reports = self.runner(True)
-            runner.consecutive_failures = 3
             runner.driver = RepeatingAlertDriver([3, 2, 4])
             runner.driver.responses = [
                 {'status': 200, 'code': 1, 'message': '网络异常，请稍后再试'},
@@ -400,7 +477,6 @@ class ConfirmationTests(unittest.TestCase):
                 self.assertEqual(driver.button.clicks, 3)
                 self.assertEqual(driver.accepted_alerts, 9)
                 self.assertIsNone(runner.submission)
-                self.assertEqual(runner.consecutive_failures, 0)
                 self.assertIn((SELECTION['date'], SELECTION['name'], SELECTION['slot']), runner.occupied_slots)
                 self.assertEqual(reports[-1][0], 'SCANNING')
                 self.assertNotIn('NEEDS_REVIEW', [report[0] for report in reports])
@@ -423,7 +499,7 @@ class ConfirmationTests(unittest.TestCase):
                 self.assertTrue(finish_if_verified(runner))
                 self.assertEqual(runner.driver.button.clicks, 1)
                 self.assertIsNotNone(runner.submission)
-                self.assertEqual(runner.occupied_slots, {})
+                self.assertEqual(runner.occupied_slots, set())
                 self.assertIn('CHECKING_ORDER', [report[0] for report in reports])
                 self.assertEqual(reports[-1][0], 'NEEDS_REVIEW')
 

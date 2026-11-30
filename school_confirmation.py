@@ -6,13 +6,12 @@ Retry explicit server failures on the same form. Reconcile ambiguous writes.
 import re
 import hashlib
 import json
-import time
 from urllib.request import build_opener, ProxyHandler
 from urllib.parse import urlparse
 from selenium.webdriver.common.by import By
 from selenium.common.exceptions import NoAlertPresentException, WebDriverException
 from booking_rules import now
-from creation_watch import CreationWatch, creation_outcome, business_failure
+from creation_watch import CreationWatch, creation_outcome, business_failure, transient_message
 from payment_flow import continue_payment, payment_amount, matches_selection
 
 
@@ -151,17 +150,18 @@ def finish_if_verified(runner):
     driver = runner.driver
     config = getattr(runner, 'config', {})
     watch = CreationWatch(driver)
+    validation_watch = getattr(runner, 'validation_watch', None)
+    validation_sequence = getattr(runner, 'validation_sequence', None)
     stage = 'validation'
-    until = time.monotonic() + 25
     agreement_notified = False
     attempts = 0
     sequence = 0
     pending_message = None
+    validation_message = None
     monitor_installed = False
 
     def review(message, **extra):
         runner.report('NEEDS_REVIEW', message, selection=runner.submission, **extra)
-        runner.capture('school-message')
         runner.alert()
         return True
 
@@ -179,7 +179,6 @@ def finish_if_verified(runner):
                 if result[0] == 'PAYMENT_STARTING':
                     return continue_payment(runner)
                 runner.report(*result, selection=runner.submission)
-                runner.capture('reconciled-order')
                 runner.alert()
                 return True
         return review('已查询订单，但无法确定提交结果；保留当前场次并停止重复下单。', school_message=message)
@@ -193,20 +192,22 @@ def finish_if_verified(runner):
                 return review('当前弹窗来源无法核验为学校预约/支付页面，保留弹窗请本人核对。')
             message = '\n'.join(messages) if messages else None
             if message is not None:
-                # Time spent clearing dialogs must not consume the response wait.
-                until = time.monotonic() + 25
                 if stage in ('creation', 'retry'):
                     pending_message = message
+                else:
+                    validation_message = message
 
             current_url = driver.current_url
             parsed = urlparse(current_url)
             if parsed.hostname != 'book.neu.edu.cn' or parsed.path.startswith('/booking/page/order/'):
                 body = driver.find_element(By.TAG_NAME, 'body').text
+                if not body.strip():
+                    runner.stop.wait(0.1)
+                    continue
                 result = result_state(current_url, body, runner.submission)
                 if result:
                     if result[0] == 'PAYMENT_STARTING':
                         return continue_payment(runner)
-                    runner.capture('order-result')
                     runner.report(*result, selection=runner.submission)
                     runner.alert()
                     return True
@@ -214,26 +215,36 @@ def finish_if_verified(runner):
                 runner.alert()
                 return True
 
-            if stage == 'validation' and messages:
-                failure = business_failure(message)
+            validation_completed = False
+            validation_result = None
+            if stage == 'validation' and validation_watch:
+                validation_snapshot = validation_watch.snapshot()
+                if not validation_snapshot or validation_snapshot.get('pending') or validation_snapshot.get('active'):
+                    runner.stop.wait(0.1)
+                    continue
+                last_validation = validation_snapshot.get('last')
+                if last_validation and last_validation.get('sequence') == validation_sequence:
+                    validation_completed = True
+                    validation_result = last_validation
+            if stage == 'validation' and (validation_message or validation_result):
+                validation_text = validation_message or (validation_result or {}).get('message')
+                failure = business_failure(validation_text)
                 if failure == 'existing':
-                    return reconcile(message)
+                    return reconcile(validation_text)
                 if failure == 'rejected':
-                    return review('学校校验返回不可继续的提示，已确认弹窗并停止：' + message)
+                    return review('学校校验返回不可继续的提示，已确认弹窗并停止：' + validation_text)
                 if failure == 'occupied':
-                    return runner.resume_after_occupied(message)
+                    return runner.resume_after_occupied(validation_text)
 
             if stage in ('creation', 'retry'):
                 snapshot = watch.snapshot()
                 outcome = creation_outcome(snapshot, sequence, pending_message)
-                if (outcome == 'unknown' and pending_message is None and not (snapshot or {}).get('last')
-                        and time.monotonic() < until):
+                last_result = (snapshot or {}).get('last')
+                if outcome == 'unknown' and (not last_result or last_result.get('sequence') != sequence):
                     runner.stop.wait(0.1)
                     continue
                 pending_message = pending_message or ((snapshot or {}).get('last') or {}).get('message')
                 if outcome == 'pending':
-                    if time.monotonic() >= until:
-                        return reconcile('订单请求仍未完成，暂不重复点击。')
                     runner.stop.wait(0.1)
                     continue
                 if outcome == 'retry':
@@ -248,15 +259,14 @@ def finish_if_verified(runner):
                         if runner.stop.wait(delay):
                             break
                         stage = 'retry'
-                        until = time.monotonic() + 25
                         continue  # Recheck late dialogs and responses after waiting.
                 elif outcome == 'occupied':
                     response_message = ((snapshot or {}).get('last') or {}).get('message')
                     message = response_message if business_failure(response_message) == 'occupied' else pending_message
+                    if not watch.reset_after_rejection():
+                        return review('场次已满，但页面仍有请求未结束，请核对后再换场。')
                     return runner.resume_after_occupied(message or '学校明确返回该场次已约满。')
                 elif outcome == 'created':
-                    if time.monotonic() >= until:
-                        return reconcile('接口已返回成功，但订单页面尚未显示。')
                     pending_message = None
                     runner.stop.wait(0.1)
                     continue
@@ -265,23 +275,31 @@ def finish_if_verified(runner):
                 elif outcome in ('rejected', 'changed'):
                     return review('学校返回不可重试的提示或预约表单发生变化，已停止。', school_message=pending_message)
                 else:
-                    return reconcile(pending_message or '订单提交响应超时。')
+                    return reconcile(pending_message or '订单提交结果无法确定。')
 
             if stage in ('validation', 'retry'):
                 boxes = driver.find_elements(By.ID, 'read_already')
                 buttons = driver.find_elements(By.ID, 'goPay')
                 visible = boxes and buttons and boxes[0].is_displayed() and buttons[0].is_displayed()
-                if not visible and stage == 'validation' and messages:
-                    runner.consecutive_failures += 1
-                    runner.submission = None
-                    runner.publish('校验提示已确认，尚未进入条款确认页；延长间隔后重新查询。')
-                    return False
+                if not visible and stage == 'validation':
+                    # A validation request cannot create an order. Retry only
+                    # after its actual response has completed and failed.
+                    failed = bool(validation_result and (
+                        not 200 <= validation_result.get('status', 0) < 300
+                        or validation_result.get('code') not in (None, 0)
+                        or (validation_result.get('code') is None and transient_message(validation_text))))
+                    if validation_completed and failed:
+                        runner.submission = None
+                        runner.validation_retry = True
+                        runner.publish('学校校验已结束并返回提示，将等待片刻后重试同一场次。')
+                        return False
+                    if validation_message and not validation_watch:
+                        return review('校验提示已确认，但无法核对请求状态，请检查页面。', school_message=validation_message)
                 if visible:
                     if config.get('auto_accept_terms') is True:
                         terms = driver.find_element(By.ID, 'pay_button').get_attribute('textContent')
                         if not authorized_terms_match(terms or '', config):
                             runner.report('NEEDS_REVIEW', '学校条款已发生变化，停止自动勾选；请重新核对。', selection=runner.submission)
-                            runner.capture('changed-school-terms')
                             runner.alert()
                             return True
                         if not boxes[0].is_selected():
@@ -289,7 +307,6 @@ def finish_if_verified(runner):
                             runner.publish('已按你的授权勾选本次核对过的学校条款。')
                     elif not boxes[0].is_selected() and not agreement_notified:
                         runner.report('AWAITING_AGREEMENT', '学校确认页已出现：请本人阅读并勾选“我同意并遵守上述条款”；勾选后程序会自动提交，请勿重复点击去支付。', selection=runner.submission)
-                        runner.capture('school-agreement')
                         runner.alert()
                         agreement_notified = True
                     if boxes[0].is_selected() and buttons[0].is_enabled():
@@ -318,22 +335,12 @@ def finish_if_verified(runner):
                         pending_message = None
                         runner.report('CREATING_ORDER', f'正在点击同一场次的“去支付”（第{attempts}次）。', selection=runner.submission, attempt=attempts)
                         buttons[0].click()
-                        until = time.monotonic() + 25
                     elif agreement_notified:
                         # No polling request to the school; this checks local DOM only.
                         runner.stop.wait(0.15)
                         continue
-            if time.monotonic() >= until:
-                if stage == 'validation':
-                    runner.consecutive_failures += 1
-                    runner.submission = None
-                    runner.publish('本次仅校验请求超时，尚未提交订单；稍后重试。')
-                    return False
-                return reconcile('确认页面长时间没有响应。')
             runner.stop.wait(0.1)
         except WebDriverException:
-            if time.monotonic() >= until:
-                return reconcile('确认流程页面读取失败。') if attempts else review('确认页面读取失败，尚未创建订单。')
             runner.stop.wait(0.2)
     if not runner.stop.is_set():
         runner.report('EXPIRED' if stage == 'validation' else 'NEEDS_REVIEW',

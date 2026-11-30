@@ -93,7 +93,6 @@ def continue_payment(runner):
 
     def review(message):
         runner.report('PAYMENT_REVIEW', message, selection=selection)
-        runner.capture('payment-review')
         runner.alert()
         return True
 
@@ -147,7 +146,6 @@ def continue_payment(runner):
                 amount_verified = amount_verified or current_amount_verified
                 ready = qr_visible(driver, text)
                 if amount_verified and ready:
-                    runner.capture('payment-window')
                     runner.report('PENDING_PAYMENT', '已显示微信/支付宝付款二维码，请核对订单后手动付款。尚未付款，预约未最终完成。', selection=selection)
                     runner.alert()
                     return True
@@ -162,7 +160,6 @@ def continue_payment(runner):
                             finally:
                                 driver.switch_to.default_content()
                             if ready:
-                                runner.capture('payment-window')
                                 runner.report('PENDING_PAYMENT', '已显示微信/支付宝付款窗口，请手动完成付款。尚未付款，预约未最终完成。', selection=selection)
                                 runner.alert()
                                 return True
@@ -218,7 +215,6 @@ def continue_payment(runner):
                 if payment_amount(text) and not amount_matches(text, selection, limit):
                     return review('付款窗口金额与目标订单不一致，停止自动操作，请核对订单。')
                 if amount_verified and qr_visible(driver, text):
-                    runner.capture('payment-window')
                     runner.report('PENDING_PAYMENT', '已打开微信/支付宝付款窗口，请手动付款。尚未付款，预约未最终完成。', selection=selection)
                     runner.alert()
                     return True

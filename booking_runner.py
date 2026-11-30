@@ -9,31 +9,19 @@ import json
 import logging
 import os
 from pathlib import Path
-import queue
-import sys
+import secrets
 import threading
-import time
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 from selenium import webdriver
-from selenium.common.exceptions import TimeoutException, WebDriverException, SessionNotCreatedException
+from selenium.common.exceptions import WebDriverException, SessionNotCreatedException
 from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-
-from booking_rules import now, candidates, validate_config, poll_interval
+from booking_rules import now, candidates, validate_config
+from availability_reader import FORM_FILL_SCRIPT, PANEL_SCRIPT, PAGE_SNAPSHOT_SCRIPT, venue_request_url
 
 LOGGER = logging.getLogger('neu_court_booking')
-OCCUPIED_SLOT_RETRY_SECONDS = 30
-
-PANEL_SCRIPT = """
-return Array.from(document.querySelectorAll('div.selectList.sectionNotes')).map(p => ({
-  name: (p.querySelector('h2')?.childNodes[0]?.textContent || '').trim(),
-  date: (p.querySelector('.DayDiv p')?.textContent || '').trim(),
-  index: p.querySelector('p.open_up')?.id,
-  slots: Array.from(p.querySelectorAll('.TimeDiv li')).map(li => li.textContent.trim())
-}));
-"""
-
+COURT_NAMES = {f'{number}号羽毛球场' for number in range(1, 13)}
+FORM_INDICES = {str(index) for index in range(12)}
 
 class Halt(Exception):
     pass
@@ -47,16 +35,18 @@ class Runner:
         self.approve_terms = approve_terms
         self.publish = publish
         self.stop = threading.Event()
-        self.commands = queue.Queue()
         self.driver = None
         self.state = 'READY'
         self.release, self.deadline = validate_config(self.config)
-        self.prepared = False
-        self.last_keepalive = 0
-        self.last_countdown = 0
         self.submission = None
-        self.occupied_slots = {}
-        self.consecutive_failures = 0
+        self.validation_watch = None
+        self.validation_sequence = None
+        self.validation_retry = False
+        self.occupied_slots = set()
+        self.refresh_requested = threading.Event()
+        self.page_marker = None
+        self.page_loading = False
+        self.page_request_url = None
         self.thread = threading.Thread(target=self.run, daemon=True)
 
     def report(self, state, message, **extra):
@@ -78,32 +68,90 @@ class Runner:
             pass
 
     def check_target_page(self):
-        parsed = urlparse(self.driver.current_url)
-        if parsed.hostname == 'pass.neu.edu.cn':
+        url = self.driver.current_url
+        if urlsplit(url).hostname == 'pass.neu.edu.cn':
             return None
-        if parsed.hostname != 'book.neu.edu.cn' or parsed.path != '/booking/page/rule/stadium/ypg_ymb':
+        if not venue_request_url(url, self.config['booking_url']):
             raise Halt('当前页面不是已核验的羽毛球馆直达页，请打开目标页面后重新启动程序。')
-        panels = WebDriverWait(self.driver, 8, poll_frequency=0.05).until(
-            lambda driver: driver.execute_script(PANEL_SCRIPT) or False)
+        panels = self.driver.execute_script(PANEL_SCRIPT)
+        if not panels or len(panels) < 12:
+            return None
+        return self.validate_panels(panels)
+
+    def validate_panels(self, panels):
+        if not isinstance(panels, list) or any(not isinstance(panel, dict) for panel in panels):
+            raise Halt('场次列表格式变化，暂停等待核验。')
         if len(panels) != 12:
             raise Halt('页面未显示预期的12块羽毛球场，暂停等待核验。')
-        # Before the task day the site can still show today's courts.
-        if now() < self.release and now().date().isoformat() < self.config['target_date']:
-            preview = {**self.config, 'target_date': now().date().isoformat()}
-            candidates(panels, preview)
-        else:
-            candidates(panels, self.config)
-            if now().date().isoformat() != self.config['target_date']:
-                raise Halt('已不是配置中的预约日期，停止。')
+        if (any(not isinstance(panel.get('slots'), list)
+                or any(not isinstance(slot, str) for slot in panel['slots']) for panel in panels)
+                or {panel.get('name') for panel in panels} != COURT_NAMES
+                or {panel.get('index') for panel in panels} != FORM_INDICES):
+            raise Halt('场地名称、表单编号或场次格式变化，暂停等待核验。')
+        # Before the task day the site can still show today's courts. Validate
+        # their date here and let the caller filter slots only once per read.
+        current = now()
+        today = current.date().isoformat()
+        expected = self.config['target_date']
+        if current < self.release and today < expected:
+            expected = today
+        if any(panel.get('date') != expected for panel in panels):
+            raise ValueError('页面日期与目标日期不一致，停止自动预约。')
+        if today != expected:
+            raise Halt('已不是配置中的预约日期，停止。')
         return panels
 
-    def load_page(self):
-        self.driver.get(self.config['booking_url'])
-        return self.check_target_page()
+    def start_page_request(self):
+        """Navigate once; the marker prevents using the previous document while queued."""
+        target = venue_request_url(self.driver.current_url, self.config['booking_url'])
+        if not target and self.driver.current_url.startswith('chrome-error://'):
+            target = self.page_request_url
+        if not target:
+            raise Halt('当前页面不是目标场馆，请在浏览器打开南湖羽毛球馆后重试。')
+        self.page_request_url = target
+        self.page_marker = secrets.token_hex(16)
+        self.driver.execute_script('window.__neuOldDocument = arguments[0];', self.page_marker)
+        self.page_loading = True
+        self.refresh_requested.clear()
+        self.report('WAITING_PAGE', '已请求一次场馆页面，正在等待学校响应；请勿反复刷新。')
+        self.driver.get(target)
+
+    def read_availability(self):
+        """Inspect the current browser document only; never poll the school server."""
+        url = self.driver.current_url
+        host = urlsplit(url).hostname
+        if host == 'pass.neu.edu.cn':
+            return 'login', None
+        if self.page_loading and url.startswith('chrome-error://'):
+            self.page_loading = False
+            return 'rejected', None
+        if not venue_request_url(url, self.config['booking_url']):
+            if self.page_loading and host == 'book.neu.edu.cn':
+                return 'waiting', None
+            raise Halt('浏览器已离开目标场馆页，请核对页面。')
+        snapshot = self.driver.execute_script(PAGE_SNAPSHOT_SCRIPT, self.page_marker)
+        if not isinstance(snapshot, dict):
+            raise Halt('无法读取场馆页面，请核对浏览器。')
+        if self.page_loading and snapshot.get('previous'):
+            return 'waiting', None
+        panels = snapshot.get('panels')
+        if not isinstance(panels, list):
+            raise Halt('场馆页面格式变化，请核对浏览器。')
+        if snapshot.get('ready') != 'complete':
+            return 'waiting', None
+        if len(panels) < 12:
+            status = snapshot.get('status') or 0
+            if snapshot.get('ready') == 'complete' and (snapshot.get('failure') or status == 429 or status >= 500):
+                self.page_loading = False
+                return 'rejected', None
+            return 'waiting', None
+        checked = self.validate_panels(panels)
+        if self.page_loading:
+            self.page_loading = False
+            self.occupied_slots.clear()
+        return 'ready', checked
 
     def current_candidates(self, panels):
-        current = time.monotonic()
-        self.occupied_slots = {key: until for key, until in self.occupied_slots.items() if until > current}
         return [candidate for candidate in candidates(panels, self.config)
                 if (candidate['date'], candidate['name'], candidate['slot']) not in self.occupied_slots]
 
@@ -111,13 +159,23 @@ class Runner:
         """Release one rejected slot while keeping this task and browser session."""
         selection = self.submission
         key = (selection['date'], selection['name'], selection['slot'])
-        self.occupied_slots[key] = time.monotonic() + OCCUPIED_SLOT_RETRY_SECONDS
+        self.occupied_slots.add(key)
         self.submission = None
-        self.consecutive_failures = 0
         self.report('SCANNING', f"{selection['name']} {selection['slot']} 已约满；已确认提示，"
-                    f'暂时跳过该场次{OCCUPIED_SLOT_RETRY_SECONDS}秒，继续用当前登录扫描其他符合条件的场次。',
-                    selection=None, unavailable_selection=selection, school_message=message,
-                    retry_after_seconds=OCCUPIED_SLOT_RETRY_SECONDS)
+                    '跳过该场次，继续用当前登录查找其他场次。',
+                    selection=None, unavailable_selection=selection, school_message=message)
+        # The recorded school form has an explicit close control. Do not
+        # refresh the page or dismiss unrelated dialogs to move to another court.
+        close_buttons = self.driver.find_elements(By.CSS_SELECTOR, '#pay_button input[onclick="closeImg()"]')
+        for button in close_buttons:
+            if button.is_displayed():
+                button.click()
+                while not self.stop.is_set() and now() < self.deadline:
+                    overlays = self.driver.find_elements(By.ID, 'dialogBg')
+                    if not any(overlay.is_displayed() for overlay in overlays):
+                        break
+                    self.stop.wait(0.05)
+                break
         return False
 
     def prepare(self):
@@ -126,26 +184,28 @@ class Runner:
         self.report('STARTING', '正在打开学校预约浏览器，请在学校页面登录。')
         options = webdriver.ChromeOptions()
         options.add_argument('--window-size=1200,900')
-        options.page_load_strategy = 'eager'
+        options.page_load_strategy = 'none'
         # Keep alerts visible so our explicit confirmation loop can drain them.
         options.unhandled_prompt_behavior = 'ignore'
         # Avoid optional Selenium Manager usage telemetry.
         os.environ['SE_AVOID_STATS'] = 'true'
-        if '--attach-port' in sys.argv:
-            port = int(sys.argv[sys.argv.index('--attach-port') + 1])
-            options.debugger_address = f'127.0.0.1:{port}'
         self.driver = webdriver.Chrome(options=options)
-        self.driver.set_page_load_timeout(10)
-        if '--attach-port' not in sys.argv:
-            self.driver.get(self.config['booking_url'])
+        self.driver.set_script_timeout(12)
+        self.driver.get(self.config['booking_url'])
         self.report('WAITING_LOGIN', f'请在新开的 Chrome 学校页面登录；本次扫描 {self.config["target_date"]} {self.release:%H:%M}–{self.deadline:%H:%M}。')
+        redirected_after_login = False
         while not self.stop.is_set():
             if now() >= self.deadline:
                 raise Halt('已超过本次任务截止时间。')
-            parsed = urlparse(self.driver.current_url)
-            if parsed.hostname == 'book.neu.edu.cn':
-                if parsed.path != '/booking/page/rule/stadium/ypg_ymb':
-                    self.driver.get(self.config['booking_url'])
+            url = self.driver.current_url
+            if urlsplit(url).hostname == 'book.neu.edu.cn':
+                if not venue_request_url(url, self.config['booking_url']):
+                    if not redirected_after_login:
+                        redirected_after_login = True
+                        self.publish('正在打开场馆页面，等待学校响应。')
+                        self.driver.get(self.config['booking_url'])
+                    self.stop.wait(0.5)
+                    continue
                 panels = self.check_target_page()
                 if panels:
                     if self.config.get('auto_accept_terms'):
@@ -160,13 +220,11 @@ class Runner:
                             else:
                                 self.config['approved_terms_sha256'] = terms_fingerprint(terms)
                                 self.publish('本次已授权自动勾选当前条款；内容变化时暂停。')
-                    self.prepared = True
-                    self.last_keepalive = time.monotonic()
                     courts = '全部场地' if not self.config['court_numbers'] else '、'.join(
                         f'{number}号' for number in self.config['court_numbers'])
                     self.report('ARMED', f'已启用 {self.config["target_date"]} {self.release:%H:%M}–{self.deadline:%H:%M} 扫描，'
                                 f'打球时段 {self.config["play_start"]}–{self.config["play_end"]}，{courts}，最多一场。')
-                    self.publish('到设定时间后依次查询，繁忙时延长间隔；不区分免费与付费场。')
+                    self.publish('到设定时间请求一次场馆页面，等待响应；不区分免费与付费场。')
                     if self.config.get('auto_accept_terms'):
                         self.publish('当前学校条款已核对；根据你的明确授权，预约时会自动勾选，付款仍由你手动完成。')
                     (self.runtime / 'connection.json').write_text(json.dumps({
@@ -175,42 +233,10 @@ class Runner:
                     return
             self.stop.wait(2)
 
-    def process_commands(self):
-        try:
-            command = self.commands.get_nowait()
-        except queue.Empty:
-            return
-        if command == 'check':
-            panels = self.check_target_page()
-            if panels is None:
-                raise Halt('登录已失效，请重新登录。')
-            matches = self.current_candidates(panels)
-            self.publish(f'只读检查：日期正确，{len(panels)}块场地，当前符合条件的场次{len(matches)}个。')
-
     def wait_until_release(self):
         while not self.stop.is_set() and now() < self.release:
-            self.process_commands()
             remaining = (self.release - now()).total_seconds()
-            # Refresh during the wait and once shortly before release.
-            keepalive_interval = 300 if remaining > 90 else 30
-            if remaining > 8 and time.monotonic() - self.last_keepalive >= keepalive_interval:
-                try:
-                    if self.load_page() is None:
-                        self.report('WAITING_LOGIN', '学校登录已失效，请在浏览器重新登录；程序仍等待本次扫描。')
-                        self.alert()
-                        while not self.stop.is_set() and now() < self.deadline:
-                            if self.check_target_page() is not None:
-                                self.report('ARMED', '登录已恢复，继续等待或执行本次任务。')
-                                break
-                            self.stop.wait(2)
-                except TimeoutException:
-                    self.publish('学校页面暂时加载超时，下轮再检查。')
-                self.last_keepalive = time.monotonic()
             self.stop.wait(min(max(remaining, 0.01), 0.25))
-
-    def capture(self, name):
-        # Public builds do not persist authenticated pages, QR codes or screenshots.
-        pass
 
     def submit(self, candidate):
         # Revalidate all selection constraints immediately before a write.
@@ -229,15 +255,10 @@ class Runner:
         expand = self.driver.find_element(By.ID, index)
         if '展开预约' in expand.text:
             expand.click()
-        # This site stores its selected time in a span, as in both reviewed projects.
-        # Only an actual current option within the confirmed scope is copied.
-        trigger = self.driver.find_element(By.ID, f'trigger{index}')
-        self.driver.execute_script('arguments[0].textContent = arguments[1];', trigger, exact['form_slot'])
-        for position, companion in enumerate(self.config['companions']):
-            for prefix, value in [('name', companion['name']), ('no', companion['id'])]:
-                field = self.driver.find_element(By.ID, f'{prefix}{index}{position}')
-                field.clear()
-                field.send_keys(value)
+        # Fill the verified current form in one browser operation, preserving
+        # input/change events and refusing missing or mismatched fields.
+        if self.driver.execute_script(FORM_FILL_SCRIPT, index, exact['form_slot'], self.config['companions']) is not True:
+            raise Halt('场地表单或同行人输入框发生变化，请核对页面。')
         if self.stop.is_set():
             raise Halt('用户停止了任务。')
         self.submission = {key: exact[key] for key in ['name', 'date', 'slot', 'is_free', 'estimated_price_yuan']}
@@ -247,6 +268,25 @@ class Runner:
         self.report('SUBMITTING', f"正在尝试 {exact['name']} {exact['slot']}（{description}）。", selection=self.submission)
         button = self.driver.find_element(By.XPATH,
             f"//input[@value='提交预约信息' and @onclick='showWarn({index})']")
+        from creation_watch import ValidationWatch
+        watch = ValidationWatch(self.driver)
+        if not watch.install():
+            raise Halt('无法观察学校校验请求，请核对页面。')
+        snapshot = None
+        while not self.stop.is_set() and now() < self.deadline:
+            snapshot = watch.snapshot()
+            if not snapshot:
+                raise Halt('无法观察学校校验请求，请核对页面。')
+            if not snapshot.get('pending') and not snapshot.get('active'):
+                break
+            self.stop.wait(0.1)
+        if self.stop.is_set() or now() >= self.deadline:
+            raise Halt('任务已停止或到达截止时间，未提交校验。')
+        self.validation_watch = watch
+        self.validation_sequence = snapshot['sequence'] + 1
+        self.validation_retry = False
+        if self.stop.is_set() or now() >= self.deadline:
+            raise Halt('任务已停止或到达截止时间，未提交校验。')
         button.click()
         return self.observe_submission()
 
@@ -254,35 +294,60 @@ class Runner:
         from school_confirmation import finish_if_verified
         return finish_if_verified(self)
 
+    def wait_for_next_query(self, seconds):
+        remaining = (self.deadline - now()).total_seconds()
+        self.stop.wait(max(0, min(seconds, remaining)))
+
     def scan(self):
-        self.report('SCANNING', '已到扫描开始时间，正在查找所选日期、打球时段和场地。')
-        rounds = 0
+        login_notified = False
         while not self.stop.is_set() and now() < self.deadline:
-            round_started = time.monotonic()
-            try:
-                panels = self.load_page()
-                if panels is None:
-                    raise Halt('登录失效，请在浏览器重新登录后重启任务。')
+            if urlsplit(self.driver.current_url).hostname != 'pass.neu.edu.cn':
+                break
+            if not login_notified:
+                self.report('WAITING_LOGIN', '学校需要重新登录，请在浏览器完成登录；程序会继续等待。')
+                self.alert()
+                login_notified = True
+            self.wait_for_next_query(self.config['poll_seconds'])
+        if not self.stop.is_set() and now() < self.deadline:
+            self.start_page_request()
+        last_state = None
+        empty_reported = False
+        while not self.stop.is_set() and now() < self.deadline:
+            if self.refresh_requested.is_set() and not self.page_loading:
+                self.start_page_request()
+                last_state = None
+                empty_reported = False
+            if self.state == 'WAITING_RETRY' and not self.page_loading:
+                self.wait_for_next_query(self.config['poll_seconds'])
+                continue
+            status, panels = self.read_availability()
+            if status != last_state:
+                if status == 'login':
+                    self.report('WAITING_LOGIN', '学校需要重新登录，请在浏览器完成登录；程序会继续等待。')
+                    self.alert()
+                elif status == 'rejected':
+                    self.report('WAITING_RETRY', '学校页面返回繁忙或网络错误；如需再次查询，请点击“重新查询一次”。')
+                elif status == 'ready':
+                    self.report('SCANNING', '学校页面已返回，正在检查当前场次。')
+                last_state = status
+                empty_reported = False
+            if status == 'ready':
                 available = self.current_candidates(panels)
-                rounds += 1
-                self.report('SCANNING', f'第{rounds}轮：找到{len(available)}个符合条件的场次。',
-                            scan_round=rounds, candidate_count=len(available),
-                            query_duration_ms=round((time.monotonic() - round_started) * 1000))
+                if self.stop.is_set() or now() >= self.deadline:
+                    break
                 if available:
                     if self.submit(available[0]):
                         return
-                if not available:
-                    self.consecutive_failures = 0
-            except TimeoutException:
-                if self.submission:
-                    raise Halt('提交后页面超时，结果未知；请检查订单，停止重复提交。')
-                self.consecutive_failures += 1
-                self.report('SCANNING', '网站查询响应超时，稍后重试。', scan_round=rounds,
-                            consecutive_failures=self.consecutive_failures)
-            interval = poll_interval((now() - self.release).total_seconds(), self.consecutive_failures, self.config)
-            # One browser thread only. This limits query starts, including load time.
-            delay = interval if self.consecutive_failures else max(0, interval - (time.monotonic() - round_started))
-            self.stop.wait(delay)
+                    if self.validation_retry:
+                        self.wait_for_next_query(self.config.get('confirmation_retry_seconds', 0.5))
+                        self.validation_retry = False
+                    last_state = None
+                    empty_reported = False
+                    continue
+                if not empty_reported:
+                    self.report('SCANNING', '当前页面没有符合条件的场次；页面若不自动更新，可点击“重新查询一次”。', candidate_count=0)
+                    empty_reported = True
+            self.wait_for_next_query(self.config['poll_seconds'])
         if not self.stop.is_set():
             self.report('EXPIRED', '本次任务已到截止时间，未确认预约成功。')
             self.alert()
@@ -297,7 +362,9 @@ class Runner:
             if not self.stop.is_set():
                 self.scan()
             if self.stop.is_set():
-                self.report('STOPPED', '任务已停止，不再提交。')
+                message = ('任务已停止；之前的提交结果可能尚未返回，请在学校页面核对订单。'
+                           if self.submission else '任务已停止，不再提交。')
+                self.report('STOPPED', message)
         except (Halt, ValueError) as error:
             self.report('NEEDS_REVIEW', str(error))
             self.alert()
@@ -309,16 +376,12 @@ class Runner:
         except Exception as error:
             LOGGER.error('Runner failed: %s', type(error).__name__)
             self.report('FAILED', f'程序遇到异常（{type(error).__name__}），已停止；详见本机日志。')
-            self.capture('failure')
             self.alert()
         finally:
             ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
         # Keep the visible browser open for the user to inspect the final result.
         while not self.stop.wait(0.5):
-            try:
-                self.process_commands()
-            except (Halt, ValueError, WebDriverException):
-                self.publish('当前页面无法只读检查，请直接核对学校浏览器里的订单。')
+            pass
         if self.driver:
             try:
                 self.driver.quit()

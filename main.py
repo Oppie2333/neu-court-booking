@@ -19,7 +19,9 @@ from booking_runner import Runner
 
 STATES = {
     'READY': '等待设置', 'STARTING': '正在启动浏览器', 'WAITING_LOGIN': '等待学校登录',
-    'ARMED': '已就绪，等待扫描开始', 'SCANNING': '正在查找场地', 'SUBMITTING': '正在校验预约',
+    'ARMED': '已就绪，等待扫描开始', 'WAITING_PAGE': '等待学校页面响应',
+    'WAITING_RETRY': '学校页面繁忙，请选择是否重新查询',
+    'SCANNING': '正在检查当前页面的场地', 'SUBMITTING': '正在校验预约',
     'AWAITING_AGREEMENT': '等待确认学校条款', 'CREATING_ORDER': '正在提交同一场次',
     'SCHOOL_MESSAGE': '正在处理学校提示', 'RETRYING_CONFIRMATION': '正在重试确认',
     'CHECKING_ORDER': '正在核对订单', 'CONFIRMED': '已核验免费订单',
@@ -91,8 +93,8 @@ class App(tk.Tk):
         self.entry(task, '扫描结束', 'scan_end', config['scan_end'], 0, 4, 9)
         ttk.Label(task, text='时间填 HH:MM；根据学校当天规则自行设置。仅在这段时间内查询和提交，不会延续到第二天。',
                   foreground='#536579').grid(row=1, column=0, columnspan=6, sticky='w', pady=(8, 0))
-        self.entry(task, '查询间隔（秒）', 'poll_seconds', f"{config['poll_seconds']:g}", 2, 0, 9)
-        ttk.Label(task, text='推荐0.5秒；可填0.5–60秒。查询依次执行，网站繁忙时自动放慢。',
+        self.entry(task, '页面检查间隔（秒）', 'poll_seconds', f"{config['poll_seconds']:g}", 2, 0, 9)
+        ttk.Label(task, text='默认0.5秒，只检查当前页面，不会按此间隔反复向学校发请求。',
                   foreground='#536579').grid(row=2, column=2, columnspan=4, sticky='w')
         slots = ttk.LabelFrame(self.settings, text='2  想打哪个时段、哪些场地', padding=12)
         slots.pack(fill='x', pady=(0, 10))
@@ -130,6 +132,8 @@ class App(tk.Tk):
         self.start_button.pack(side='left')
         self.stop_button = ttk.Button(controls, text='停止任务', command=self.stop_task, state='disabled')
         self.stop_button.pack(side='left', padx=10)
+        self.refresh_button = ttk.Button(controls, text='重新查询一次', command=self.refresh_once, state='disabled')
+        self.refresh_button.pack(side='left')
         ttk.Button(controls, text='使用说明', command=self.show_help).pack(side='right')
         ttk.Button(controls, text='打开本机数据目录', command=lambda: os.startfile(self.directory)).pack(side='right', padx=10)
         self.status = ttk.Label(self, text='等待设置；程序尚未启动预约。', foreground='#245b8f')
@@ -164,7 +168,8 @@ class App(tk.Tk):
                 return
             widget = widget.master
 
-    def publish(self, message): self.events.put(('log', message))
+    def publish(self, message):
+        self.events.put(('log', (now().strftime('%H:%M:%S.%f')[:-3], message)))
 
     def approve_terms(self, text, stop):
         answer = {'approved': False, 'ready': threading.Event()}
@@ -235,6 +240,15 @@ class App(tk.Tk):
             self.runner.stop.set()
             self.publish('已请求停止。当前页面操作结束后关闭由助手启动的浏览器。')
 
+    def refresh_once(self):
+        runner = self.runner
+        if (runner and runner.thread.is_alive() and not runner.stop.is_set()
+                and runner.state in ('SCANNING', 'WAITING_RETRY')
+                and not runner.page_loading and runner.submission is None):
+            runner.refresh_requested.set()
+            self.refresh_button.configure(state='disabled')
+            self.publish('已请求重新查询一次；正在等待当前操作结束。')
+
     def show_help(self):
         root = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent
         doc = root / 'docs' / '使用说明.md'
@@ -259,6 +273,11 @@ class App(tk.Tk):
         self.clock.configure(text='北京时间  ' + now().strftime('%Y-%m-%d %H:%M:%S'))
         if self.runner:
             self.status.configure(text=STATES.get(self.runner.state, '正在运行'))
+            can_refresh = (self.runner.thread.is_alive() and not self.runner.stop.is_set()
+                           and self.runner.state in ('SCANNING', 'WAITING_RETRY')
+                           and not self.runner.page_loading and self.runner.submission is None
+                           and not self.runner.refresh_requested.is_set())
+            self.refresh_button.configure(state='normal' if can_refresh else 'disabled')
             if not self.runner.thread.is_alive() and self.runner.thread.ident is not None:
                 self.start_button.configure(state='normal')
                 self.stop_button.configure(state='disabled')
@@ -273,7 +292,10 @@ class App(tk.Tk):
                 self.terms_dialog(*value)
             else:
                 self.log.configure(state='normal')
-                self.log.insert('end', now().strftime('%H:%M:%S') + '  ' + value + '\n')
+                timestamp, message = value
+                self.log.insert('end', timestamp + '  ' + message + '\n')
+                if int(self.log.index('end-1c').split('.')[0]) > 1000:
+                    self.log.delete('1.0', '101.0')
                 self.log.see('end')
                 self.log.configure(state='disabled')
         self.after(200, self.tick)

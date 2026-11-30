@@ -77,9 +77,20 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(build_config({**self.values, 'poll_seconds': value}, self.current)['poll_seconds'], expected)
 
     def test_invalid_query_interval_is_rejected(self):
-        for value in ('', None, True, False, 'NaN', 'Infinity', float('nan'), float('inf'), -1, 0, 0.499, 60.001):
+        for value in ('', None, True, False, 'NaN', 'Infinity', float('nan'), float('inf'), -1, 0, 0.1, 0.49, 60.001):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 build_config({**self.values, 'poll_seconds': value}, self.current)
+
+    def test_old_fast_preferences_load_at_half_a_second_without_rewriting_the_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            path = directory / 'settings.json'
+            original = json.dumps({'poll_seconds': '0.1', 'court_numbers': [8, 2]})
+            path.write_text(original, encoding='utf-8')
+            loaded = load_preferences(directory)
+            self.assertEqual(loaded['poll_seconds'], 0.5)
+            self.assertEqual(loaded['court_numbers'], [8, 2])
+            self.assertEqual(path.read_text(encoding='utf-8'), original)
 
     def test_invalid_courts_are_rejected_and_lists_preserve_priority(self):
         for value in ('0', '13', '1-3', '1.5', 'court2', True, None, [False], [1.5]):

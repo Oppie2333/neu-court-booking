@@ -5,7 +5,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app_settings import build_config
-from booking_rules import CHINA, candidates, explicit_free, parse_slot, validate_config, poll_interval
+from booking_rules import CHINA, candidates, explicit_free, parse_slot, validate_config
 
 
 class BookingRulesTests(unittest.TestCase):
@@ -102,25 +102,12 @@ class BookingRulesTests(unittest.TestCase):
                 validate_config({**self.config, **change})
 
     def test_direct_config_rejects_invalid_query_interval_and_courts(self):
-        for value in (None, True, False, '0.5', float('nan'), float('inf'), 0.499, 60.001):
+        for value in (None, True, False, '0.5', float('nan'), float('inf'), 0.1, 0.49, 60.001):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 validate_config({**self.config, 'poll_seconds': value})
         for chosen in ('8,2', [8, 8], [0], [13], [True], [1.5]):
             with self.subTest(chosen=chosen), self.assertRaises(ValueError):
                 validate_config({**self.config, 'court_numbers': chosen})
-
-    def test_fixed_interval_does_not_change_with_elapsed_time(self):
-        config = {**self.config, 'poll_seconds': 0.75, 'fast_poll_seconds': 0.5, 'slow_poll_seconds': 60}
-        for elapsed in (0, 59, 60, 179, 180, 900, 36000):
-            with self.subTest(elapsed=elapsed):
-                self.assertEqual(poll_interval(elapsed, 0, config), 0.75)
-
-    def test_busy_backoff_uses_two_four_eight_seconds_without_accelerating_slower_settings(self):
-        for interval in (0.5, 6, 60):
-            config = {**self.config, 'poll_seconds': interval}
-            for failures, backoff in ((1, 2), (2, 4), (3, 8), (9, 8)):
-                with self.subTest(interval=interval, failures=failures):
-                    self.assertEqual(poll_interval(0, failures, config), max(interval, backoff))
 
     def test_retry_limits_allow_no_count_cap_and_reject_invalid_explicit_caps(self):
         validate_config({**self.config, 'confirmation_max_attempts': None, 'payment_max_attempts': None})

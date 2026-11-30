@@ -49,6 +49,13 @@ if (w.baseline === null) w.baseline = w.context();
 return w.baseline === w.context();
 """
 
+RESET = r"""
+const w = window.__neuCreationWatch;
+if (!w || w.pending || jQuery.active) return false;
+w.baseline = null;
+return true;
+"""
+
 
 def transient_message(message):
     return bool(re.search(r'网络异常[，,、\s]*请稍后再试|系统(?:繁忙|忙)|服务(?:繁忙|忙)|请稍后重试', message or ''))
@@ -119,6 +126,10 @@ class CreationWatch:
     def snapshot(self):
         return self.driver.execute_script(SNAPSHOT)
 
+    def reset_after_rejection(self):
+        """Forget the old form only after its request is known to have failed."""
+        return self.driver.execute_script(RESET) is True
+
     def reconcile(self, selection):
         # Read the observed '我的' page without navigating away from the form.
         # An absent row is NOT proof that a timed-out write failed.
@@ -152,6 +163,49 @@ fetch('/booking/page/orderList', {credentials:'same-origin', cache:'no-store', s
   }).then(url => { clearTimeout(timer); done(url); })
   .catch(() => { clearTimeout(timer); done(null); });
 """, selection)
+
+
+VALIDATION_INSTALL = r"""
+if (!window.jQuery) return false;
+if (window.__neuValidationWatch) return true;
+const w = window.__neuValidationWatch = {sequence:0, pending:0, last:null};
+const matches = settings => new URL(settings.url, location.href).pathname === '/booking/order/stadium/createPEValidate';
+jQuery(document).on('ajaxSend.neuValidationWatch', function(event, xhr, settings) {
+  if (!matches(settings)) return;
+  xhr.__neuValidationSequence = ++w.sequence;
+  w.pending++;
+  w.last = null;
+});
+jQuery(document).on('ajaxComplete.neuValidationWatch', function(event, xhr, settings) {
+  if (!matches(settings)) return;
+  w.pending = Math.max(0, w.pending - 1);
+  let result = xhr.responseJSON;
+  if (!result) { try { result = JSON.parse(xhr.responseText); } catch (_) {} }
+  const code = result?.code;
+  const known = (typeof code === 'number' && Number.isFinite(code)) ||
+    (typeof code === 'string' && /^-?\d+$/.test(code));
+  w.last = {sequence:xhr.__neuValidationSequence, status:xhr.status,
+    code:known ? Number(code) : null, message:typeof result?.msg === 'string' ? result.msg : ''};
+});
+return true;
+"""
+
+VALIDATION_SNAPSHOT = r"""
+const w = window.__neuValidationWatch;
+return w ? {sequence:w.sequence, pending:w.pending, active:jQuery.active, last:w.last} : null;
+"""
+
+
+class ValidationWatch:
+    """Observe the school's own validation request without issuing another one."""
+    def __init__(self, driver):
+        self.driver = driver
+
+    def install(self):
+        return self.driver.execute_script(VALIDATION_INSTALL) is True
+
+    def snapshot(self):
+        return self.driver.execute_script(VALIDATION_SNAPSHOT)
 
 
 PAYMENT_INSTALL = r"""
