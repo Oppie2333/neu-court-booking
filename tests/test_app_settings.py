@@ -25,6 +25,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(config['release_at'], '2026-10-24T11:31:00+08:00')
         self.assertEqual(config['stop_at'], '2026-10-24T11:46:00+08:00')
         self.assertEqual(config['poll_seconds'], 0.5)
+        self.assertEqual(config['requery_seconds'], 10)
         self.assertEqual(config['court_numbers'], [])
         self.assertEqual(config['companions'], [])
         self.assertFalse(config['auto_accept_terms'])
@@ -81,6 +82,14 @@ class SettingsTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 build_config({**self.values, 'poll_seconds': value}, self.current)
 
+    def test_requery_delay_is_editable_and_rejects_invalid_values(self):
+        for value, expected in (('0.5', 0.5), ('10', 10), ('300', 300)):
+            with self.subTest(value=value):
+                self.assertEqual(build_config({**self.values, 'requery_seconds': value}, self.current)['requery_seconds'], expected)
+        for value in ('', None, True, 'NaN', 'Infinity', -1, 0.49, 300.1):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                build_config({**self.values, 'requery_seconds': value}, self.current)
+
     def test_old_fast_preferences_load_at_half_a_second_without_rewriting_the_file(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -89,6 +98,7 @@ class SettingsTests(unittest.TestCase):
             path.write_text(original, encoding='utf-8')
             loaded = load_preferences(directory)
             self.assertEqual(loaded['poll_seconds'], 0.5)
+            self.assertEqual(loaded['requery_seconds'], 10)
             self.assertEqual(loaded['court_numbers'], [8, 2])
             self.assertEqual(path.read_text(encoding='utf-8'), original)
 
@@ -114,7 +124,8 @@ class SettingsTests(unittest.TestCase):
             build_config({**self.values, 'companions': five + [five[0]]}, self.current)
 
     def test_save_keeps_only_editable_preferences_and_derives_clock_times(self):
-        config = build_config({**self.values, 'court_numbers': '8,2', 'auto_accept_terms': True}, self.current)
+        config = build_config({**self.values, 'court_numbers': '8,2', 'requery_seconds': '7.5',
+                               'auto_accept_terms': True}, self.current)
         config['approved_terms_sha256'] = 'not-inheritable'
         config['scan_start'] = 'incorrect-stale-ui-value'
         with tempfile.TemporaryDirectory() as temp:
@@ -122,21 +133,23 @@ class SettingsTests(unittest.TestCase):
             save_preferences(config, root)
             saved = json.loads((root / 'settings.json').read_text(encoding='utf-8'))
             self.assertEqual(set(saved), {'scan_start', 'scan_end', 'play_start', 'play_end', 'court_numbers',
-                                          'poll_seconds', 'companions'})
+                                          'poll_seconds', 'requery_seconds', 'companions'})
             self.assertEqual(saved['scan_start'], '11:31')
             self.assertEqual(saved['court_numbers'], [8, 2])
+            self.assertEqual(saved['requery_seconds'], 7.5)
             with patch('app_settings.now', return_value=self.current + timedelta(days=1)):
                 loaded = load_preferences(root)
             self.assertEqual(loaded['target_date'], '2026-10-25')
             self.assertEqual(loaded['release_at'], '2026-10-25T11:31:00+08:00')
             self.assertEqual(loaded['companions'], self.values['companions'])
+            self.assertEqual(loaded['requery_seconds'], 7.5)
             self.assertFalse(loaded['auto_accept_terms'])
             self.assertEqual(loaded['approved_terms_sha256'], '')
 
     def test_summary_contains_both_windows_and_court_priority_without_retired_modes(self):
         config = build_config({**self.values, 'court_numbers': '8,2', 'poll_seconds': '0.75'}, self.current)
         summary = task_summary(config)
-        for value in ('2026-10-24', '11:31', '11:46', '14:00', '21:00', '8、2', '0.75', '最多一场', '手动'):
+        for value in ('2026-10-24', '11:31', '11:46', '14:00', '21:00', '8、2', '0.75', '10秒', '最多一场', '手动'):
             self.assertIn(value, summary)
         for retired in ('免费优先', '周末模式', '周内模式', '前60秒', '付费备选'):
             self.assertNotIn(retired, summary)

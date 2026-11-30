@@ -129,6 +129,22 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual([c['slot'] for c in self.runner.current_candidates(panels)], ['15:00-16:00'])
         self.assertEqual(len(self.runner.occupied_slots), 1)
 
+    def test_uncertain_submission_prevents_automatic_requery(self):
+        panels = [{'name': '10号羽毛球场', 'date': '2026-10-24', 'index': '9',
+                   'slots': ['14:00-15:00 可用']}]
+        self.runner.read_availability = Mock(return_value=('ready', panels))
+        self.runner.start_page_request = Mock()
+        self.runner.alert = Mock()
+        def uncertain(candidate):
+            self.runner.submission = candidate
+            return False
+        self.runner.submit = Mock(side_effect=uncertain)
+        with patch('booking_runner.now', return_value=self.current):
+            self.runner.scan()
+        self.runner.start_page_request.assert_called_once()
+        self.runner.submit.assert_called_once()
+        self.assertEqual(self.runner.state, 'NEEDS_REVIEW')
+
     def test_only_occupied_candidates_expire_normally_without_relogin(self):
         panels = [{'name': '10号羽毛球场', 'date': '2026-10-24', 'index': '9',
                    'slots': ['14:00-15:00 可用']}]

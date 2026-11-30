@@ -68,7 +68,8 @@ class WaitingScannerTests(unittest.TestCase):
     def test_single_slow_page_request_no_repeat_and_no_old_document_submission(self):
         old = self.snapshot(previous=True, panels=[dict(panel, slots=['14:00-15:00 可用']) for panel in self.panels])
         fresh = self.snapshot()
-        reads = [old] * 12 + [fresh] * 3
+        reads = [old] * 60 + [fresh] * 3
+        elapsed = [0.0]
         def execute(script, *args):
             return reads.pop(0) if script == PAGE_SNAPSHOT_SCRIPT else None
         self.runner.driver.execute_script.side_effect = execute
@@ -76,22 +77,97 @@ class WaitingScannerTests(unittest.TestCase):
         waits = []
         def wait(delay):
             waits.append(delay)
-            if len(waits) >= 14:
+            elapsed[0] += delay
+            if len(waits) >= 62:
                 self.runner.stop.set()
             return False
         self.runner.stop.wait = wait
-        with patch('booking_runner.now', return_value=self.current):
+        with patch('booking_runner.now', return_value=self.current), \
+                patch('booking_runner.monotonic', side_effect=lambda: elapsed[0]):
             self.runner.scan()
         self.runner.driver.get.assert_called_once_with(self.runner.config['booking_url'])
         self.runner.submit.assert_not_called()
-        self.assertGreaterEqual(sum(waits), 6)
+        self.assertGreaterEqual(sum(waits), 30)
 
-    def test_completed_busy_page_requires_an_explicit_retry(self):
+    def test_completed_busy_page_is_detected_without_an_overlapping_request(self):
         self.runner.page_loading = True
         self.runner.driver.execute_script.return_value = self.snapshot(panels=[], status=503, failure=True)
         self.assertEqual(self.runner.read_availability(), ('rejected', None))
         self.assertFalse(self.runner.page_loading)
         self.runner.driver.get.assert_not_called()
+
+    def test_empty_page_is_queried_again_after_delay_and_new_slot_is_submitted(self):
+        elapsed, requests = [0.0], []
+        new_panels = [dict(panel) for panel in self.panels]
+        new_panels[9]['slots'] = ['14:00-15:00 可用']
+        def execute(script, *args):
+            if script == PAGE_SNAPSHOT_SCRIPT:
+                return self.snapshot(panels=new_panels if len(requests) >= 2 else self.panels)
+            return None
+        self.runner.driver.execute_script.side_effect = execute
+        self.runner.driver.get.side_effect = lambda _url: requests.append(elapsed[0])
+        self.runner.stop.wait = lambda delay: elapsed.__setitem__(0, elapsed[0] + delay) or False
+        def submit(_candidate):
+            elapsed[0] += 40  # A slow submission must never start another request.
+            return True
+        self.runner.submit = Mock(side_effect=submit)
+        with patch('booking_runner.now', return_value=self.current), \
+                patch('booking_runner.monotonic', side_effect=lambda: elapsed[0]):
+            self.runner.scan()
+        self.assertEqual(requests, [0.0, 10.0])
+        self.runner.submit.assert_called_once()
+        self.assertEqual(self.runner.submit.call_args.args[0]['name'], '10号羽毛球场')
+
+    def test_completed_busy_responses_retry_with_increasing_delay(self):
+        elapsed, requests = [0.0], []
+        self.runner.driver.execute_script.side_effect = lambda script, *args: (
+            self.snapshot(panels=[], status=503, failure=True) if script == PAGE_SNAPSHOT_SCRIPT else None)
+        def requested(_url):
+            requests.append(elapsed[0])
+            if len(requests) == 4:
+                self.runner.stop.set()
+        self.runner.driver.get.side_effect = requested
+        self.runner.stop.wait = lambda delay: elapsed.__setitem__(0, elapsed[0] + delay) or False
+        with patch('booking_runner.now', return_value=self.current), \
+                patch('booking_runner.monotonic', side_effect=lambda: elapsed[0]):
+            self.runner.scan()
+        self.assertEqual(requests, [0.0, 10.0, 30.0, 70.0])
+
+    def test_stop_during_empty_page_wait_prevents_requery(self):
+        elapsed, requests = [0.0], []
+        self.runner.driver.execute_script.side_effect = lambda script, *args: (
+            self.snapshot() if script == PAGE_SNAPSHOT_SCRIPT else None)
+        self.runner.driver.get.side_effect = lambda _url: requests.append(elapsed[0])
+        def wait(delay):
+            elapsed[0] += delay
+            if elapsed[0] >= 7:
+                self.runner.stop.set()
+            return False
+        self.runner.stop.wait = wait
+        with patch('booking_runner.now', return_value=self.current), \
+                patch('booking_runner.monotonic', side_effect=lambda: elapsed[0]):
+            self.runner.scan()
+        self.assertEqual(requests, [0.0])
+
+    def test_login_page_during_busy_backoff_does_not_trigger_a_new_request(self):
+        elapsed, requests = [0.0], []
+        self.runner.alert = Mock()
+        self.runner.driver.execute_script.side_effect = lambda script, *args: (
+            self.snapshot(panels=[], status=503, failure=True) if script == PAGE_SNAPSHOT_SCRIPT else None)
+        self.runner.driver.get.side_effect = lambda _url: requests.append(elapsed[0])
+        def wait(delay):
+            elapsed[0] += delay
+            self.runner.driver.current_url = 'https://pass.neu.edu.cn/login'
+            if elapsed[0] >= 12:
+                self.runner.stop.set()
+            return False
+        self.runner.stop.wait = wait
+        with patch('booking_runner.now', return_value=self.current), \
+                patch('booking_runner.monotonic', side_effect=lambda: elapsed[0]):
+            self.runner.scan()
+        self.assertEqual(requests, [0.0])
+        self.runner.alert.assert_called_once()
+        self.assertEqual(self.runner.state, 'WAITING_LOGIN')
 
     def test_no_new_page_request_until_user_requests_one(self):
         self.runner.driver.execute_script.side_effect = lambda script, *args: (

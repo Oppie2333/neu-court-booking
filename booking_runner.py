@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import secrets
 import threading
+from time import monotonic
 from urllib.parse import urlsplit
 
 from selenium import webdriver
@@ -224,7 +225,7 @@ class Runner:
                         f'{number}号' for number in self.config['court_numbers'])
                     self.report('ARMED', f'已启用 {self.config["target_date"]} {self.release:%H:%M}–{self.deadline:%H:%M} 扫描，'
                                 f'打球时段 {self.config["play_start"]}–{self.config["play_end"]}，{courts}，最多一场。')
-                    self.publish('到设定时间请求一次场馆页面，等待响应；不区分免费与付费场。')
+                    self.publish('到设定时间查询场馆页面，等待响应；无合适场次时自动重新查询。')
                     if self.config.get('auto_accept_terms'):
                         self.publish('当前学校条款已核对；根据你的明确授权，预约时会自动勾选，付款仍由你手动完成。')
                     (self.runtime / 'connection.json').write_text(json.dumps({
@@ -312,23 +313,57 @@ class Runner:
             self.start_page_request()
         last_state = None
         empty_reported = False
+        next_request_at = None
+        busy_attempts = 0
+        requery_seconds = self.config.get('requery_seconds', 10)
         while not self.stop.is_set() and now() < self.deadline:
-            if self.refresh_requested.is_set() and not self.page_loading:
+            if self.submission is not None:
+                self.report('NEEDS_REVIEW', '上一场次的提交结果尚未核实，已暂停重新查询；请先核对学校订单。',
+                            selection=self.submission)
+                self.alert()
+                return
+            if self.refresh_requested.is_set() and not self.page_loading and self.submission is None:
                 self.start_page_request()
                 last_state = None
                 empty_reported = False
+                next_request_at = None
             if self.state == 'WAITING_RETRY' and not self.page_loading:
-                self.wait_for_next_query(self.config['poll_seconds'])
+                if urlsplit(self.driver.current_url).hostname == 'pass.neu.edu.cn':
+                    next_request_at = None
+                    last_state = 'login'
+                    self.report('WAITING_LOGIN', '学校需要重新登录，请在浏览器完成登录；程序会继续等待。')
+                    self.alert()
+                    continue
+                if next_request_at is not None and monotonic() >= next_request_at and self.submission is None:
+                    if self.stop.is_set() or now() >= self.deadline:
+                        break
+                    self.start_page_request()
+                    last_state = None
+                    empty_reported = False
+                    next_request_at = None
+                    continue
+                delay = self.config['poll_seconds']
+                if next_request_at is not None:
+                    delay = min(delay, max(0, next_request_at - monotonic()))
+                self.wait_for_next_query(delay)
                 continue
             status, panels = self.read_availability()
             if status != last_state:
                 if status == 'login':
+                    next_request_at = None
                     self.report('WAITING_LOGIN', '学校需要重新登录，请在浏览器完成登录；程序会继续等待。')
                     self.alert()
                 elif status == 'rejected':
-                    self.report('WAITING_RETRY', '学校页面返回繁忙或网络错误；如需再次查询，请点击“重新查询一次”。')
+                    busy_attempts += 1
+                    delay = min(max(120, requery_seconds), requery_seconds * 2 ** min(busy_attempts - 1, 10))
+                    next_request_at = monotonic() + delay
+                    self.report('WAITING_RETRY', f'学校页面返回繁忙或网络错误；等待{delay:g}秒后自动重新查询。')
                 elif status == 'ready':
+                    busy_attempts = 0
+                    next_request_at = None
                     self.report('SCANNING', '学校页面已返回，正在检查当前场次。')
+                elif status == 'waiting':
+                    next_request_at = None
                 last_state = status
                 empty_reported = False
             if status == 'ready':
@@ -336,6 +371,7 @@ class Runner:
                 if self.stop.is_set() or now() >= self.deadline:
                     break
                 if available:
+                    next_request_at = None
                     if self.submit(available[0]):
                         return
                     if self.validation_retry:
@@ -345,9 +381,21 @@ class Runner:
                     empty_reported = False
                     continue
                 if not empty_reported:
-                    self.report('SCANNING', '当前页面没有符合条件的场次；页面若不自动更新，可点击“重新查询一次”。', candidate_count=0)
+                    next_request_at = monotonic() + requery_seconds
+                    self.report('SCANNING', f'当前页面没有符合条件的场次；等待{requery_seconds:g}秒后自动重新查询。', candidate_count=0)
                     empty_reported = True
-            self.wait_for_next_query(self.config['poll_seconds'])
+                if next_request_at is not None and monotonic() >= next_request_at and not self.page_loading:
+                    if self.stop.is_set() or now() >= self.deadline:
+                        break
+                    self.start_page_request()
+                    last_state = None
+                    empty_reported = False
+                    next_request_at = None
+                    continue
+            delay = self.config['poll_seconds']
+            if next_request_at is not None:
+                delay = min(delay, max(0, next_request_at - monotonic()))
+            self.wait_for_next_query(delay)
         if not self.stop.is_set():
             self.report('EXPIRED', '本次任务已到截止时间，未确认预约成功。')
             self.alert()

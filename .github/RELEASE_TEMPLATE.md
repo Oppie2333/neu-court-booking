@@ -1,14 +1,14 @@
-# v1.2.0-preview.7 · 等待学校响应
+# v1.2.0-preview.8 · 分批放场自动查询
 
 **预发布测试版 · 2026-11-30**
 
-🏸 下载 `NEUCourtBooking-1.2.0-preview.7-windows-x64.zip`，完整解压后运行。需要 Windows 10/11 x64 和 Chrome；首次启动浏览器需联网获取驱动。
+🏸 下载 `NEUCourtBooking-1.2.0-preview.8-windows-x64.zip`，完整解压后运行。需要 Windows 10/11 x64 和 Chrome；首次启动浏览器需联网获取驱动。
 
 - ⏳ 页面请求、校验和提交后等待响应，避免请求未结束时反复操作。
 - 🔄 学校明确返回失败后重试；约满后保留登录，尝试其他候选。
-- 🖱️ 当前页面没有合适场次且未自动更新时，可点“重新查询一次”。页面检查间隔不代表向学校发请求的频率。
+- 🔄 当前页面没有合适场次时，页面返回后默认等待10秒再自动查询；等待时间可调，繁忙时自动延长。
 - 💳 最多一场、每场最多 30 元；登录、条款授权和最终付款由本人完成。
 
-旧版曾在多台电脑上多次预约成功。本版已做本地模拟，但真实学校高峰流程仍待验证；不保证抢到，建议提前启动并登录。待支付不等于预约成功。
+旧版曾在多台电脑上多次预约成功。本版自动重新查询是否符合学校新版排队流程仍待高峰实测；不保证抢到，建议提前启动并登录。待支付不等于预约成功。
 
-📖 [使用说明](https://github.com/Oppie2333/neu-court-booking/blob/v1.2.0-preview.7/docs/使用说明.md) · 💬 [问题反馈](https://github.com/Oppie2333/neu-court-booking/issues)
+📖 [使用说明](https://github.com/Oppie2333/neu-court-booking/blob/v1.2.0-preview.8/docs/使用说明.md) · 💬 [问题反馈](https://github.com/Oppie2333/neu-court-booking/issues)

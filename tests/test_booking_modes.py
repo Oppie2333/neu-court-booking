@@ -74,7 +74,7 @@ class PreferenceMigrationTests(unittest.TestCase):
             self.assertTrue(set(saved).isdisjoint({'booking_mode', 'paid_fallback', 'fallback_start', 'fallback_end'}))
 
     def test_malformed_new_preferences_fail_with_value_error(self):
-        for saved in ([], {'poll_seconds': True}, {'court_numbers': [13]}, {'scan_start': 'invalid'},
+        for saved in ([], {'poll_seconds': True}, {'requery_seconds': True}, {'court_numbers': [13]}, {'scan_start': 'invalid'},
                       {'scan_start': '21:00', 'scan_end': '14:00'}, {'play_start': '21:00', 'play_end': '14:00'}):
             with self.subTest(saved=saved), self.assertRaises(ValueError):
                 self.load(saved)

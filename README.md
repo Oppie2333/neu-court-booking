@@ -4,14 +4,14 @@
 <p align="center">🏸 东北大学南湖羽毛球预约助手</p>
 
 <p align="center">
-  <a href="https://github.com/Oppie2333/neu-court-booking/releases/tag/v1.2.0-preview.7"><img src="https://img.shields.io/badge/version-1.2.0--preview.7-217c74?style=flat-square" alt="v1.2.0-preview.7 预发布"></a>
+  <a href="https://github.com/Oppie2333/neu-court-booking/releases/tag/v1.2.0-preview.8"><img src="https://img.shields.io/badge/version-1.2.0--preview.8-217c74?style=flat-square" alt="v1.2.0-preview.8 预发布"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-245a96?style=flat-square" alt="Windows 10/11 x64">
   <img src="https://img.shields.io/badge/requires-Chrome-596675?style=flat-square" alt="需要 Chrome">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-596675?style=flat-square" alt="MIT"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Oppie2333/neu-court-booking/releases/download/v1.2.0-preview.7/NEUCourtBooking-1.2.0-preview.7-windows-x64.zip">📦 下载 Windows 版</a> ·
+  <a href="https://github.com/Oppie2333/neu-court-booking/releases/download/v1.2.0-preview.8/NEUCourtBooking-1.2.0-preview.8-windows-x64.zip">📦 下载 Windows 版</a> ·
   <a href="docs/使用说明.md">📖 使用说明</a> ·
   <a href="https://github.com/Oppie2333/neu-court-booking/issues">💬 反馈问题</a>
 </p>
@@ -30,7 +30,7 @@
 2. **⚙️ 填写并登录**：设置日期、扫描时间、打球时段、备选场地和同行人，提前登录学校页面。
 3. **🏸 等待并核对**：程序等待学校响应；约满时尝试其他候选。出现付款窗口后，核对订单并**本人付款**。
 
-🔄 扫描开始时请求一次场馆页面。若页面没有合适场次且不自动更新，可点击 **“重新查询一次”**；等待响应时不要反复刷新。页面检查间隔只控制本机检查，不代表学校请求频率。
+🔄 本轮没有合适场次时，等页面返回后自动重新查询，默认等待 **10 秒**，可自行调整；学校繁忙时等待更久。页面加载或提交期间不重复请求。
 
 🔐 最多一场、每场最多 30 元；自动勾选条款须经本次授权。待支付不等于预约成功，以学校有效订单为准。首次启动浏览器需联网获取驱动。
 

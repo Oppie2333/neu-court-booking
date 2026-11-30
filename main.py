@@ -20,7 +20,7 @@ from booking_runner import Runner
 STATES = {
     'READY': '等待设置', 'STARTING': '正在启动浏览器', 'WAITING_LOGIN': '等待学校登录',
     'ARMED': '已就绪，等待扫描开始', 'WAITING_PAGE': '等待学校页面响应',
-    'WAITING_RETRY': '学校页面繁忙，请选择是否重新查询',
+    'WAITING_RETRY': '学校页面繁忙，等待后自动重新查询',
     'SCANNING': '正在检查当前页面的场地', 'SUBMITTING': '正在校验预约',
     'AWAITING_AGREEMENT': '等待确认学校条款', 'CREATING_ORDER': '正在提交同一场次',
     'SCHOOL_MESSAGE': '正在处理学校提示', 'RETRYING_CONFIRMATION': '正在重试确认',
@@ -96,6 +96,9 @@ class App(tk.Tk):
         self.entry(task, '页面检查间隔（秒）', 'poll_seconds', f"{config['poll_seconds']:g}", 2, 0, 9)
         ttk.Label(task, text='默认0.5秒，只检查当前页面，不会按此间隔反复向学校发请求。',
                   foreground='#536579').grid(row=2, column=2, columnspan=4, sticky='w')
+        self.entry(task, '重新查询等待（秒）', 'requery_seconds', f"{config['requery_seconds']:g}", 3, 0, 9)
+        ttk.Label(task, text='默认10秒；本轮无合适场次时，加载完成后等待再查，学校繁忙时自动延长。',
+                  foreground='#536579').grid(row=3, column=2, columnspan=4, sticky='w')
         slots = ttk.LabelFrame(self.settings, text='2  想打哪个时段、哪些场地', padding=12)
         slots.pack(fill='x', pady=(0, 10))
         self.entry(slots, '打球最早开始', 'play_start', config['play_start'], 0, 0, 9)

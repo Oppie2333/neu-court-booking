@@ -29,6 +29,19 @@ def query_interval(value, *, migrate=False):
     return seconds
 
 
+def requery_interval(value):
+    """Delay after a completed empty page before requesting a new one."""
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError('重新查询等待时间请填0.5–300秒，例如10。') from error
+    if not math.isfinite(seconds) or not 0.5 <= seconds <= 300:
+        raise ValueError('重新查询等待时间请填0.5–300秒，例如10。')
+    return seconds
+
+
 def minutes(value):
     if not isinstance(value, str) or not re.fullmatch(r'\d{1,2}:\d{2}', value):
         raise ValueError('时间请填HH:MM。')
@@ -162,6 +175,7 @@ def validate_config(config):
     if not isinstance(interval, (int, float)):
         raise ValueError('页面检查间隔应为0.5–60秒。')
     query_interval(interval)
+    requery_interval(config.get('requery_seconds', 10))
     try:
         retry = config.get('confirmation_retry_seconds', 0.5)
         backoff = config.get('confirmation_max_backoff_seconds', 2)

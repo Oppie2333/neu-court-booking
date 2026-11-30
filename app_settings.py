@@ -5,10 +5,11 @@ import os
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from booking_rules import BOOKING_URL, CHINA, now, minutes, court_numbers, query_interval, validate_config
+from booking_rules import BOOKING_URL, CHINA, now, minutes, court_numbers, query_interval, requery_interval, validate_config
 
-VERSION = '1.2.0-preview.7'
-PREFERENCE_KEYS = ('scan_start', 'scan_end', 'play_start', 'play_end', 'court_numbers', 'poll_seconds', 'companions')
+VERSION = '1.2.0-preview.8'
+PREFERENCE_KEYS = ('scan_start', 'scan_end', 'play_start', 'play_end', 'court_numbers', 'poll_seconds',
+                   'requery_seconds', 'companions')
 
 
 def data_directory():
@@ -39,6 +40,7 @@ def default_config():
         'release_at': release.isoformat(), 'stop_at': stop.isoformat(),
         'scan_start': release.strftime('%H:%M'), 'scan_end': stop.strftime('%H:%M'),
         'play_start': '14:00', 'play_end': '21:00', 'court_numbers': [], 'poll_seconds': 0.5,
+        'requery_seconds': 10.0,
         'max_price_yuan': 30, 'student_hourly_rate_yuan': 15,
         'payment_mode': 'manual', 'max_successful_bookings': 1,
         'confirmation_retry_seconds': 0.5, 'confirmation_max_backoff_seconds': 2,
@@ -70,6 +72,7 @@ def load_preferences(directory):
         raise ValueError('保存的打球结束时间应晚于开始时间。')
     config['court_numbers'] = court_numbers(config['court_numbers'])
     config['poll_seconds'] = query_interval(config['poll_seconds'], migrate=True)
+    config['requery_seconds'] = requery_interval(config['requery_seconds'])
     day = date.fromisoformat(config['target_date'])
     config['release_at'] = _dated(day, config['scan_start']).isoformat()
     config['stop_at'] = _dated(day, config['scan_end']).isoformat()
@@ -111,6 +114,7 @@ def build_config(values, current=None):
         'scan_start': scan_start, 'scan_end': scan_end, 'play_start': play_start, 'play_end': play_end,
         'court_numbers': court_numbers(values.get('court_numbers', [])),
         'poll_seconds': query_interval(values.get('poll_seconds', 0.5)),
+        'requery_seconds': requery_interval(values.get('requery_seconds', 10)),
         'companions': [{'name': str(row.get('name') or '').strip(), 'id': str(row.get('id') or '').strip()}
                        for row in companions if str(row.get('name') or '').strip() or str(row.get('id') or '').strip()],
         # This requests approval of current terms after login; no approval persists.
@@ -128,6 +132,7 @@ def task_summary(config):
         f'扫描时间：{release:%H:%M}–{stop:%H:%M}',
         f"打球时间范围：{config['play_start']}–{config['play_end']}，完整场次须位于范围内",
         f'场地优先顺序：{courts}', '按场地顺序，再按较早的场次开始时间选择',
-        f"页面检查间隔：{config['poll_seconds']:g}秒，只检查当前页面，不反复请求学校",
+        f"页面检查间隔：{config['poll_seconds']:g}秒，只读取当前页面，不是重新查询的间隔",
+        f"无合适场次时：本轮完成后等待{config['requery_seconds']:g}秒，再自动重新查询；繁忙时延长",
         f"同行人：{len(config['companions'])}位", '最多一场；每场最多30元；需要付款时由本人手动完成',
     ])
